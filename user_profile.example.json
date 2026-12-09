@@ -1,0 +1,32 @@
+{
+  "account_holder_names": [
+    "YOUR FULL NAME",
+    "YOUR SHORT NAME"
+  ],
+  "self_transfer_keywords": [
+    "YOUR NAME"
+  ],
+  "employer_keywords": [
+    "YOUR EMPLOYER NAME"
+  ],
+  "statement_header_skip_tokens": [
+    "YOURCITY",
+    "YOURSTATE",
+    "MRYOURNAME"
+  ],
+  "rent_amount_rules": [
+    {
+      "keyword": "LANDLORD NAME",
+      "min_amount": 10000
+    },
+    {
+      "exact_amount": 25000
+    }
+  ],
+  "card_last4_map": {
+    "swiggy_hdfc": "",
+    "axis_flipkart": "",
+    "scapia_federal": [],
+    "au_bank": ""
+  }
+}

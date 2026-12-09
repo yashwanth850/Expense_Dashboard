@@ -1,0 +1,31 @@
+# Local databases & financial data (NEVER commit)
+expenses.db
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+
+# Personal statements, exports & archives
+statements/
+investments/
+*.pdf
+*.xlsx
+*.xls
+*.csv
+*.zip
+
+# Local user configuration & secrets
+rules.json
+user_profile.json
+client_secret*.json
+.env
+.env.*
+
+# Python & OS artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+.pytest_cache/
