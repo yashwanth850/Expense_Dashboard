@@ -7,6 +7,7 @@ from user_profile import (
     get_employer_keywords,
     get_rent_amount_rules,
     get_self_transfer_keywords,
+    match_card_by_last4_or_text,
 )
 
 RULES_PATH = "rules.json"
@@ -162,13 +163,13 @@ def categorize_row(narration: str, withdrawal: float, deposit: float, source: st
     if "SCAPIA" in str(source or "").upper() and narr.strip() == "SCAPIA":
         return "Expense", "Tour", "Matched rule: Travel on Scapia"
 
-    # Keyword rules in priority order
+    # Keyword rules in dynamic priority order (supports custom user categories)
     # Strip UPI settlement bank handles (e.g. @RXAIRTEL, @MAIRTEL, @OKHDFCBANK) so gateway bank names
     # like Airtel Payments Bank don't hijack merchants such as Swiggy, Zomato, Dominos, or Flipkart.
     compact_kw = re.sub(r"@[A-Z0-9]+", "", compact)
     narr_kw = re.sub(r"@[A-Z0-9\s]{2,18}(?=-|\b)", "", narr)
     kw_map = rules.get("keyword_rules", {})
-    priority = ["Stocks", "rent", "Flights", "Tour", "clothes", "Services", "Travel/Petrol", "Groceries", "Food"]
+    priority = get_category_priority(rules)
     for cat in priority:
         for kw in kw_map.get(cat, []):
             if _has(narr_kw, compact_kw, [kw]):
@@ -178,14 +179,36 @@ def categorize_row(narration: str, withdrawal: float, deposit: float, source: st
     return "Expense", "Other", f"Other: {classify_other_subbucket(narration, family_keywords=rules.get('family_keywords'))}"
 
 
+def get_category_priority(rules: dict) -> list[str]:
+    """Returns ordered category matching priority, automatically including any custom user categories."""
+    default_order = ["Stocks", "rent", "Flights", "Tour", "clothes", "Services", "Travel/Petrol", "Groceries", "Food"]
+    configured = rules.get("category_priority")
+    base = list(configured) if isinstance(configured, list) and configured else list(default_order)
+    seen = set(base)
+    for cat in list(rules.get("categories", [])) + list(rules.get("keyword_rules", {}).keys()):
+        if cat and cat != "Other" and cat not in seen:
+            base.append(cat)
+            seen.add(cat)
+    return [c for c in base if c and c != "Other"]
+
+
 def classify_cred_payee(payee: str, wd: float, rules: dict, scapia_amts: set = None):
-    """Classifies an HDFC CRED CLUB payment once enriched with the exact payee/card from a CRED statement."""
+    """Classifies a bank CRED CLUB payment once enriched with the exact payee/card from a CRED statement."""
     p = str(payee or "").upper()
     scapia_amts = scapia_amts or set()
     if "SCAPIA" in p:
         if any(abs(wd - sa) <= 2.0 for sa in scapia_amts):
             return "Transfer/Excluded", "Scapia Bill Payment", f"CRED: {payee} (Deduplicated via Scapia)"
         return "Expense", "Other", f"CRED: {payee} (Upload matching Scapia PDF to itemize)"
+
+    # Dynamic user-configured card fallback category (works for any bank/card)
+    matched_card = match_card_by_last4_or_text(text=p)
+    if matched_card:
+        def_cat = str(matched_card.get("default_category", "") or "").strip()
+        if def_cat and def_cat != "Auto (Threshold)" and def_cat in rules.get("categories", []):
+            flow = "Investment" if def_cat == "Stocks" else "Expense"
+            return flow, def_cat, f"CRED: {payee} ({matched_card['name']} default)"
+
     if "SWIGGY" in p:
         return "Expense", "Food", f"CRED: {payee} (Swiggy Food/Groceries/Dineout)"
     if "AXIS" in p:
@@ -193,10 +216,10 @@ def classify_cred_payee(payee: str, wd: float, rules: dict, scapia_amts: set = N
         if wd > thresh:
             return "Expense", rules.get("axis_cc_above_category", "Other"), f"CRED: {payee} > ₹{int(thresh):,} (Electronics/Major)"
         return "Expense", rules.get("axis_cc_below_category", "clothes"), f"CRED: {payee} ≤ ₹{int(thresh):,} (Clothes & Stuff)"
-    if any(k in p for k in ["AU BANK", "SBI", "HDFC", "ICICI", "KOTAK", "AMEX"]):
+    if any(k in p for k in ["AU BANK", "SBI", "HDFC", "ICICI", "KOTAK", "AMEX", "IDFC", "INDUSIND", "YES BANK", "RBL", "ONE CARD", "ONECARD"]):
         thresh = float(rules.get("axis_cc_threshold", 10000))
         if wd > thresh:
-            return "Expense", "Other", f"CRED: {payee} (CC Bill > ₹{int(thresh):,})"
+            return "Expense", rules.get("axis_cc_above_category", "Other"), f"CRED: {payee} (CC Bill > ₹{int(thresh):,})"
         return "Expense", "Other", f"CRED: {payee} (CC Bill)"
     # Fallback to standard keyword rules against the CRED payee name
     return categorize_row(payee, wd, 0.0, "HDFC Bank", rules, scapia_amts)

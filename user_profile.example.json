@@ -23,10 +23,20 @@
       "exact_amount": 25000
     }
   ],
-  "card_last4_map": {
-    "swiggy_hdfc": "",
-    "axis_flipkart": "",
-    "scapia_federal": [],
-    "au_bank": ""
-  }
+  "cards": [
+    {
+      "name": "HDFC Swiggy Card",
+      "bank": "HDFC",
+      "last4": "1234",
+      "itemized_via_gmail": true,
+      "default_category": "Food"
+    },
+    {
+      "name": "ICICI Amazon Pay Card",
+      "bank": "ICICI",
+      "last4": "5678",
+      "itemized_via_gmail": false,
+      "default_category": "Auto (Threshold)"
+    }
+  ]
 }

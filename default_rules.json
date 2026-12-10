@@ -25,6 +25,17 @@
     "Tour",
     "Other"
   ],
+  "category_priority": [
+    "Stocks",
+    "rent",
+    "Flights",
+    "Tour",
+    "clothes",
+    "Services",
+    "Travel/Petrol",
+    "Groceries",
+    "Food"
+  ],
   "keyword_rules": {
     "Stocks": [
       "ICCLGROWW",

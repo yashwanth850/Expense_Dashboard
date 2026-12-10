@@ -19,9 +19,8 @@ All bank statements, credit card bills, investments, and SQLite databases stay s
    source .venv/bin/activate
    pip install -r requirements.txt
    ```
-2. **(Optional) Configure personal rules & card mappings locally:**
-   - Copy `user_profile.example.json` to `user_profile.json` (gitignored) and add your name, employer keyword, rent heuristics, or credit card last-4 digits.
-   - Category rules and family transfer keywords saved in the UI are stored locally in `rules.json` (gitignored).
+2. **(Optional) Configure personal rules, categories & credit cards:**
+   - Open the **Rules** tab in the UI to add custom categories, adjust category matching priority, configure any number of credit cards (HDFC, ICICI, SBI, Axis, Federal, Kotak, Amex, etc.), and set your name/employer/rent rules — everything is saved locally in gitignored `rules.json` and `user_profile.json` (no manual JSON editing required; see `user_profile.example.json` for schema reference).
 3. **Run the dashboard locally:**
    ```bash
    streamlit run app.py

@@ -6,9 +6,8 @@ from pypdf import PdfReader
 
 from user_profile import (
     get_account_holder_names,
-    get_card_last4,
-    get_card_last4_list,
     get_statement_header_skip_tokens,
+    match_card_by_last4_or_text,
 )
 
 try:
@@ -372,18 +371,19 @@ def _normalize_cred_ccbp_card(bank_name: str, last4: str) -> str:
     """Maps CRED CCBP (Bank Name + Last 4 Digits) into rich card labels compatible with classify_cred_payee."""
     b = re.sub(r"\s+", " ", str(bank_name or "")).strip().upper()
     l4 = str(last4 or "").strip()
-    swiggy_l4 = get_card_last4("swiggy_hdfc")
-    axis_fk_l4 = get_card_last4("axis_flipkart")
-    scapia_l4s = get_card_last4_list("scapia_federal")
-    au_l4 = get_card_last4("au_bank")
-    if (swiggy_l4 and l4 == swiggy_l4) or ("HDFC" in b and "SWIGGY" in b):
-        return f"HDFC SWIGGY {l4 or swiggy_l4}".strip()
-    if (axis_fk_l4 and l4 == axis_fk_l4) or ("AXIS" in b and "FLIPKART" in b):
-        return f"AXIS FLIPKART {l4 or axis_fk_l4}".strip()
-    if (scapia_l4s and l4 in scapia_l4s) or "FEDERAL" in b or "SCAPIA" in b:
+    matched = match_card_by_last4_or_text(last4=l4, text=b)
+    if matched:
+        cname = matched["name"].upper()
+        cl4 = l4 or matched.get("last4", "")
+        return f"{cname} {cl4}".strip() if cl4 and cl4 not in cname else cname
+    if "HDFC" in b and "SWIGGY" in b:
+        return f"HDFC SWIGGY {l4}".strip()
+    if "AXIS" in b and "FLIPKART" in b:
+        return f"AXIS FLIPKART {l4}".strip()
+    if "FEDERAL" in b or "SCAPIA" in b:
         return f"SCAPIA FEDERAL {l4}".strip()
-    if (au_l4 and l4 == au_l4) or "AU " in b or b.startswith("AU"):
-        return f"AU BANK {l4 or au_l4}".strip()
+    if "AU " in b or b.startswith("AU"):
+        return f"AU BANK {l4}".strip()
     return f"{b} {l4}".strip()
 
 

@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pandas as pd
 import requests
 
-from user_profile import get_card_last4, get_card_last4_list
+from user_profile import match_card_by_last4_or_text
 
 try:
     import certifi
@@ -495,20 +495,29 @@ _AMT_RE = re.compile(r"(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)", re.I)
 
 def _detect_email_source(sender: str, subject: str, body: str) -> str:
     txt = f"{sender} {subject} {body}".upper()
-    scapia_l4s = get_card_last4_list("scapia_federal")
-    axis_fk_l4 = get_card_last4("axis_flipkart")
-    swiggy_l4 = get_card_last4("swiggy_hdfc")
-    au_l4 = get_card_last4("au_bank")
-    if "SCAPIA" in txt or "FEDERAL BANK" in txt or any(l4 in txt for l4 in scapia_l4s):
+    matched_card = match_card_by_last4_or_text(text=txt)
+    if matched_card:
+        return f"{matched_card['name']} (Live Email)"
+    if "SCAPIA" in txt or "FEDERAL BANK" in txt:
         return "Scapia Card (Live Email)"
-    if "AXIS" in txt and ((axis_fk_l4 and axis_fk_l4 in txt) or "CREDIT CARD" in txt or "FLIPKART" in txt):
-        return "Axis Flipkart Card (Live Email)"
-    if "HDFC" in txt and ((swiggy_l4 and swiggy_l4 in txt) or "SWIGGY HDFC" in txt or "CREDIT CARD" in txt):
-        if (swiggy_l4 and swiggy_l4 in txt) or "SWIGGY" in f"{subject} {body[:250]}".upper():
+    if "AXIS" in txt and ("CREDIT CARD" in txt or "FLIPKART" in txt):
+        return "Axis Flipkart Card (Live Email)" if "FLIPKART" in txt else "Axis Credit Card (Live Email)"
+    if "HDFC" in txt and ("SWIGGY HDFC" in txt or "CREDIT CARD" in txt):
+        if "SWIGGY" in f"{subject} {body[:250]}".upper():
             return "HDFC Swiggy Card (Live Email)"
         return "HDFC Credit Card (Live Email)"
-    if "AU BANK" in txt or "AU SMALL FINANCE" in txt or (au_l4 and au_l4 in txt):
+    if "AU BANK" in txt or "AU SMALL FINANCE" in txt:
         return "AU Bank Card (Live Email)"
+    if "ICICI" in txt and "CREDIT CARD" in txt:
+        return "ICICI Credit Card (Live Email)"
+    if "SBI" in txt and ("SBI CARD" in txt or "CREDIT CARD" in txt):
+        return "SBI Credit Card (Live Email)"
+    if "KOTAK" in txt and "CREDIT CARD" in txt:
+        return "Kotak Credit Card (Live Email)"
+    if "AMEX" in txt or "AMERICAN EXPRESS" in txt:
+        return "Amex Card (Live Email)"
+    if "IDFC" in txt and "CREDIT CARD" in txt:
+        return "IDFC Credit Card (Live Email)"
     if "HDFC" in txt:
         return "HDFC Bank (Live Email)"
     if "AXIS" in txt:

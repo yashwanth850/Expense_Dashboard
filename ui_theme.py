@@ -27,6 +27,7 @@ CATEGORY_COLORS = {
     "clothes": "#EC4899",
     "Services": "#A78BFA",
     "Travel/Petrol": "#14B8A6",
+    "Flights": "#0EA5E9",
     "Stocks": "#818CF8",
     "Other": "#64748B",
     "Other · CC Bill > ₹10k (Electronics/Major)": "#F43F5E",

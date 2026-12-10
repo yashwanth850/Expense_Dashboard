@@ -43,7 +43,13 @@ if not hasattr(_ge_mod, "run_full_3year_gmail_enrichment") or not hasattr(_ge_mo
 
 from parsers import detect_and_parse_pdf_full, parse_tabular_file, PDFPasswordRequired
 from market_prices import refresh_holdings_live_prices, _is_mutual_fund_row
-from user_profile import get_card_last4
+from user_profile import (
+    get_card_last4,
+    get_itemized_gmail_cards,
+    load_user_profile,
+    match_card_by_last4_or_text,
+    save_user_profile,
+)
 from gmail_sync import (
     get_gmail_connection_status,
     test_and_save_imap_credentials,
@@ -67,6 +73,7 @@ from categorizer import (
     categorize_row,
     classify_other_subbucket,
     classify_cred_payee,
+    get_category_priority,
 )
 from excel_exporter import export_to_excel_bytes
 from analytics import (
@@ -1200,8 +1207,15 @@ def reconcile_all_statements(rules_dict: dict) -> dict:
 
     # --- Layer 3: CRED Statement Enrichment (only on remaining non-deduplicated bank CRED payments) ---
     cred_enriched_count = 0
-    has_swiggy_card = (fresh["source"] == "HDFC Swiggy Card").any()
-    swiggy_dates = fresh[fresh["source"] == "HDFC Swiggy Card"]["date"] if has_swiggy_card else pd.Series(dtype="datetime64[ns]")
+    itemized_card_sources = {}
+    if (fresh["source"] == "HDFC Swiggy Card").any():
+        itemized_card_sources["HDFC Swiggy Card"] = fresh[fresh["source"] == "HDFC Swiggy Card"]["date"]
+    for _icard in get_itemized_gmail_cards():
+        _cname = _icard["name"]
+        for _src_cand in (_cname, f"{_cname} (Live Email)"):
+            if (fresh["source"] == _src_cand).any():
+                itemized_card_sources[_cname] = fresh[fresh["source"] == _src_cand]["date"]
+                break
     if not cred_df.empty and not bank_cc_df.empty:
         scapia_totals = compute_scapia_bill_totals(fresh)
         used_cred_idx = set()
@@ -1221,13 +1235,20 @@ def reconcile_all_statements(rules_dict: dict) -> dict:
             best_idx = (cands["amount"] - wd).abs().idxmin()
             used_cred_idx.add(best_idx)
             payee = str(cred_df.loc[best_idx, "payee"])
-            # If HDFC Swiggy Card is itemized via Gmail alerts for the preceding 40-day window, deduplicate the lump-sum CRED bill
-            if "SWIGGY" in payee.upper() and has_swiggy_card:
-                win = swiggy_dates[(swiggy_dates >= dt - pd.Timedelta(days=45)) & (swiggy_dates <= dt)]
+            # Deduplicate lump-sum CRED bill if the matched card is already itemized via Gmail alerts in the preceding 45 days
+            matched_itemized_name = None
+            _mc = match_card_by_last4_or_text(text=payee)
+            if _mc and _mc["name"] in itemized_card_sources:
+                matched_itemized_name = _mc["name"]
+            elif "SWIGGY" in payee.upper() and "HDFC Swiggy Card" in itemized_card_sources:
+                matched_itemized_name = "HDFC Swiggy Card"
+            if matched_itemized_name:
+                card_dates = itemized_card_sources[matched_itemized_name]
+                win = card_dates[(card_dates >= dt - pd.Timedelta(days=45)) & (card_dates <= dt)]
                 if not win.empty:
                     matched_bank_hashes.add(h)
-                    note = f"Deduplicated — itemized via HDFC Swiggy Card alerts ({len(win)} swipes)"
-                    cat = "HDFC Swiggy Card Bill Payment"
+                    note = f"Deduplicated — itemized via {matched_itemized_name} alerts ({len(win)} swipes)"
+                    cat = f"{matched_itemized_name} Bill Payment"
                     fresh.at[idx, "flow_type"] = "Transfer/Excluded"
                     fresh.at[idx, "category"] = cat
                     fresh.at[idx, "net_expense"] = 0.0
@@ -3929,12 +3950,12 @@ with tab_exp:
                 st.rerun()
 
 # ==========================================
-# TAB 5: SMART RULES ENGINE
+# TAB 5: SMART RULES, CATEGORIES & PROFILE
 # ==========================================
 with tab_rules:
     render_section_header(
-        "Auto-Categorization Rules Engine",
-        "Tune credit card thresholds and merchant keyword lists, then re-apply across your entire ledger.",
+        "Auto-Categorization Rules, Categories & Personal Profile",
+        "Customize merchant keywords, custom categories, priority order, credit cards, and personal detection rules — saved locally.",
     )
     rules_fb = st.session_state.get("rules_feedback")
     if rules_fb:
@@ -3942,42 +3963,270 @@ with tab_rules:
         getattr(st, fb_level, st.info)(fb_msg)
         st.session_state["rules_feedback"] = None
 
-    c_t1, c_t2, c_t3 = st.columns(3)
-    new_thresh = c_t1.number_input("Axis / CC Bill Threshold (₹)", value=int(rules.get("axis_cc_threshold", 10000)), step=1000)
-    above_cat = c_t2.selectbox("Category if CC Bill > Threshold", rules["categories"], index=rules["categories"].index(rules.get("axis_cc_above_category", "Other")))
-    below_cat = c_t3.selectbox("Category if CC Bill ≤ Threshold", rules["categories"], index=rules["categories"].index(rules.get("axis_cc_below_category", "clothes")))
+    rtab_kw, rtab_cats, rtab_prof = st.tabs([
+        "Category Keywords & Priority",
+        "Manage Custom Categories",
+        "My Profile & Credit Cards",
+    ])
 
-    sel_rule_cat = st.selectbox("Edit Keywords for Category", list(rules["keyword_rules"].keys()))
-    kw_text = st.text_area("Comma-separated keywords (case-insensitive)", value=", ".join(rules["keyword_rules"][sel_rule_cat]), height=120)
+    with rtab_kw:
+        all_cats = list(rules.get("categories", ["Other"]))
+        if "Other" not in all_cats:
+            all_cats.append("Other")
+        above_default = rules.get("axis_cc_above_category", "Other")
+        below_default = rules.get("axis_cc_below_category", "clothes")
+        above_idx = all_cats.index(above_default) if above_default in all_cats else all_cats.index("Other")
+        below_idx = all_cats.index(below_default) if below_default in all_cats else 0
 
-    fam_text = st.text_area(
-        "Family Transfer Keywords (separated from Core Personal Spend in Overview, Budgets & FY Compare)",
-        value=", ".join(rules.get("family_keywords", [])),
-        height=72,
-    )
+        c_t1, c_t2, c_t3 = st.columns(3)
+        new_thresh = c_t1.number_input("Credit Card Bill Threshold (₹)", value=int(rules.get("axis_cc_threshold", 10000)), step=1000, key="rules_cc_thresh")
+        above_cat = c_t2.selectbox("Category if CC Bill > Threshold", all_cats, index=above_idx, key="rules_cc_above")
+        below_cat = c_t3.selectbox("Category if CC Bill ≤ Threshold", all_cats, index=below_idx, key="rules_cc_below")
 
-    c_b1, c_b2 = st.columns(2)
-    if c_b1.button("Save Rules", type="primary"):
-        rules["axis_cc_threshold"] = new_thresh
-        rules["axis_cc_above_category"] = above_cat
-        rules["axis_cc_below_category"] = below_cat
-        rules["keyword_rules"][sel_rule_cat] = [k.strip() for k in kw_text.split(",") if k.strip()]
-        rules["family_keywords"] = [k.strip() for k in fam_text.split(",") if k.strip()]
-        save_rules(rules)
-        st.session_state["rules_feedback"] = ("success", "Rules & family keywords saved to `rules.json`.")
-        st.rerun()
+        editable_rule_cats = [c for c in all_cats if c != "Other"]
+        for k in rules.get("keyword_rules", {}).keys():
+            if k != "Other" and k not in editable_rule_cats:
+                editable_rule_cats.append(k)
+        sel_rule_cat = st.selectbox("Edit Keywords for Category", editable_rule_cats, key="rules_sel_cat")
+        kw_text = st.text_area(
+            "Comma-separated keywords (case-insensitive)",
+            value=", ".join(rules.get("keyword_rules", {}).get(sel_rule_cat, [])),
+            height=120,
+            key="rules_kw_text",
+        )
 
-    if c_b2.button("Re-apply Rules to All Stored Transactions"):
-        if not df_all.empty:
-            scapia_amts = compute_scapia_bill_totals(df_all)
-            re_cat = apply_categorization(df_all[["date", "source", "narration", "withdrawal", "deposit"]], rules, scapia_amts)
-            re_cat["txn_hash"] = df_all["txn_hash"].values
-            update_categorization_in_place(re_cat)
-            rec = reconcile_all_statements(rules)
-            st.session_state["rules_feedback"] = (
-                "success",
-                f"🔄 Re-categorized **{len(re_cat):,}** transactions · auto-excluded **{rec['card_dedup']}** card bill payment(s) & enriched **{rec['cred_enriched']}** CRED bill(s).",
-            )
+        fam_text = st.text_area(
+            "Family Transfer Keywords (separated from Core Personal Spend in Overview, Budgets & FY Compare)",
+            value=", ".join(rules.get("family_keywords", [])),
+            height=72,
+            key="rules_fam_text",
+        )
+
+        cur_priority = get_category_priority(rules)
+        prio_options = list(dict.fromkeys(cur_priority + editable_rule_cats))
+        new_priority = st.multiselect(
+            "Category Matching Priority Order (first matching category wins — e.g., keep Groceries before Food)",
+            options=prio_options,
+            default=cur_priority,
+            key="rules_cat_priority",
+        )
+
+        c_b1, c_b2 = st.columns(2)
+        if c_b1.button("Save Rules", type="primary", key="rules_save_btn"):
+            rules["axis_cc_threshold"] = new_thresh
+            rules["axis_cc_above_category"] = above_cat
+            rules["axis_cc_below_category"] = below_cat
+            rules.setdefault("keyword_rules", {})[sel_rule_cat] = [k.strip() for k in kw_text.split(",") if k.strip()]
+            rules["family_keywords"] = [k.strip() for k in fam_text.split(",") if k.strip()]
+            # Preserve any omitted categories at the end of priority so nothing is silently skipped
+            final_prio = list(new_priority) + [c for c in editable_rule_cats if c not in new_priority]
+            rules["category_priority"] = final_prio
+            save_rules(rules)
+            st.session_state["rules_feedback"] = ("success", "Rules, category priority & family keywords saved to `rules.json`.")
+            st.rerun()
+
+        if c_b2.button("Re-apply Rules to All Stored Transactions", key="rules_reapply_btn"):
+            if not df_all.empty:
+                scapia_amts = compute_scapia_bill_totals(df_all)
+                re_cat = apply_categorization(df_all[["date", "source", "narration", "withdrawal", "deposit"]], rules, scapia_amts)
+                re_cat["txn_hash"] = df_all["txn_hash"].values
+                update_categorization_in_place(re_cat)
+                rec = reconcile_all_statements(rules)
+                st.session_state["rules_feedback"] = (
+                    "success",
+                    f"🔄 Re-categorized **{len(re_cat):,}** transactions · auto-excluded **{rec['card_dedup']}** card bill payment(s) & enriched **{rec['cred_enriched']}** CRED bill(s).",
+                )
+                st.rerun()
+
+    with rtab_cats:
+        st.caption("Create new spending categories (e.g., `EMI`, `Fitness`, `Pets`, `Education`) or remove unused ones. Saved locally in `rules.json`.")
+        mc1, mc2 = st.columns([2, 1])
+        new_cat_name = mc1.text_input("New Category Name", placeholder="e.g. Fitness, EMI, Education, Pets", key="new_cat_name_inp").strip()
+        new_cat_budget = mc2.number_input("Monthly Budget (₹, optional)", min_value=0, value=0, step=500, key="new_cat_budget_inp")
+        new_cat_kws = st.text_input("Initial Keywords (comma-separated, optional)", placeholder="e.g. CULTFIT, GYM, DECATHLON", key="new_cat_kws_inp")
+
+        if st.button("Add Custom Category", type="primary", key="add_custom_cat_btn"):
+            if not new_cat_name:
+                st.warning("Enter a category name first.")
+            elif any(c.lower() == new_cat_name.lower() for c in rules.get("categories", [])):
+                st.warning(f"Category `{new_cat_name}` already exists.")
+            else:
+                cats = list(rules.get("categories", []))
+                if "Other" in cats:
+                    cats.insert(cats.index("Other"), new_cat_name)
+                else:
+                    cats.append(new_cat_name)
+                rules["categories"] = cats
+                rules.setdefault("keyword_rules", {})[new_cat_name] = [k.strip() for k in new_cat_kws.split(",") if k.strip()]
+                if new_cat_budget > 0:
+                    rules.setdefault("monthly_budgets", {})[new_cat_name] = int(new_cat_budget)
+                prio = get_category_priority(rules)
+                if new_cat_name not in prio:
+                    insert_pos = prio.index("Groceries") if "Groceries" in prio else len(prio)
+                    prio.insert(insert_pos, new_cat_name)
+                rules["category_priority"] = prio
+                save_rules(rules)
+                st.session_state["rules_feedback"] = ("success", f"Added custom category **{new_cat_name}** to `rules.json`.")
+                st.rerun()
+
+        st.markdown("---")
+        protected_cats = {"Other", "Stocks"}
+        removable_cats = [c for c in rules.get("categories", []) if c not in protected_cats]
+        if removable_cats:
+            dc1, dc2 = st.columns([2, 1])
+            del_cat = dc1.selectbox("Remove Category from Rules", removable_cats, key="del_custom_cat_sel")
+            with dc2:
+                st.markdown("<div style='height: 28px'></div>", unsafe_allow_html=True)
+                if st.button("Delete Category", key="del_custom_cat_btn"):
+                    rules["categories"] = [c for c in rules.get("categories", []) if c != del_cat]
+                    rules.get("keyword_rules", {}).pop(del_cat, None)
+                    rules.get("monthly_budgets", {}).pop(del_cat, None)
+                    rules["category_priority"] = [c for c in get_category_priority(rules) if c != del_cat]
+                    if rules.get("axis_cc_above_category") == del_cat:
+                        rules["axis_cc_above_category"] = "Other"
+                    if rules.get("axis_cc_below_category") == del_cat:
+                        rules["axis_cc_below_category"] = "Other"
+                    save_rules(rules)
+                    st.session_state["rules_feedback"] = ("warning", f"Removed category **{del_cat}** from `rules.json`. Existing ledger rows remain unchanged until re-applied.")
+                    st.rerun()
+
+    with rtab_prof:
+        user_prof = load_user_profile()
+        st.caption(
+            "Personal settings are stored strictly locally in gitignored `user_profile.json` so anyone can run this codebase "
+            "with their own banks, credit cards, employer, and rent rules without modifying code."
+        )
+
+        if not df_all.empty and st.button("Auto-Detect Cards & Employer from Ledger", key="prof_autodetect_btn"):
+            import re as _re_prof
+            found_cards = []
+            seen_l4 = {c.get("last4", "") for c in user_prof.get("cards", []) if c.get("last4")}
+            cred_notes = df_all[df_all["note"].astype(str).str.startswith("CRED:", na=False)]["note"].astype(str).unique()
+            for cn in cred_notes:
+                m_c = _re_prof.search(r"CRED:\s*([A-Z0-9\s]+?)\s+(\d{4})\b", cn, _re_prof.I)
+                if m_c and m_c.group(2) not in seen_l4:
+                    cname_raw = m_c.group(1).strip().title()
+                    l4_found = m_c.group(2)
+                    found_cards.append(f"{cname_raw} (••••{l4_found})")
+                    seen_l4.add(l4_found)
+            sal_rows = df_all[df_all["category"].isin(["Salary", "Reimbursement"])]["narration"].astype(str).head(5).tolist()
+            tips = []
+            if found_cards:
+                tips.append("Detected cards in CRED history not yet in profile: **" + ", ".join(found_cards) + "**")
+            if sal_rows:
+                tips.append("Sample Salary/Reimbursement narrations: `" + "` · `".join(s[:48] for s in sal_rows[:2]) + "`")
+            if tips:
+                st.info(" | ".join(tips))
+            else:
+                st.success("All detected cards from your ledger are already configured in `user_profile.json`.")
+
+        p1, p2 = st.columns(2)
+        prof_names = p1.text_input(
+            "Account Holder Names (comma-separated)",
+            value=", ".join(user_prof.get("account_holder_names", [])),
+            placeholder="e.g. Jane Doe, J Doe",
+            key="prof_holder_names",
+        )
+        prof_self = p2.text_input(
+            "Self-Transfer Keywords (comma-separated)",
+            value=", ".join(user_prof.get("self_transfer_keywords", [])),
+            placeholder="e.g. JANE DOE, OWN ACCOUNT",
+            key="prof_self_kws",
+        )
+
+        p3, p4 = st.columns(2)
+        prof_emp = p3.text_input(
+            "Employer / Reimbursement Keywords (comma-separated)",
+            value=", ".join(user_prof.get("employer_keywords", [])),
+            placeholder="e.g. ACME TECHNOLOGIES",
+            key="prof_emp_kws",
+        )
+        prof_hdr_skip = p4.text_input(
+            "PDF Header Skip Tokens (city/address/name words)",
+            value=", ".join(user_prof.get("statement_header_skip_tokens", [])),
+            placeholder="e.g. BENGALURU, KARNATAKA, MRJANEDOE",
+            key="prof_hdr_skip",
+        )
+
+        st.markdown("**My Credit Cards** (works for any Indian bank — used by Gmail Sync, CRED parser & auto-deduplication)")
+        card_cat_options = ["Auto (Threshold)"] + list(rules.get("categories", ["Other"]))
+        cards_rows = user_prof.get("cards", [])
+        cards_df_init = pd.DataFrame(
+            cards_rows if cards_rows else [{"name": "", "bank": "", "last4": "", "itemized_via_gmail": False, "default_category": "Auto (Threshold)"}]
+        )
+        for col_name, col_def in [
+            ("name", ""), ("bank", ""), ("last4", ""), ("itemized_via_gmail", False), ("default_category", "Auto (Threshold)")
+        ]:
+            if col_name not in cards_df_init.columns:
+                cards_df_init[col_name] = col_def
+        edited_cards_df = st.data_editor(
+            cards_df_init[["name", "bank", "last4", "itemized_via_gmail", "default_category"]],
+            num_rows="dynamic",
+            width="stretch",
+            hide_index=True,
+            key="prof_cards_editor",
+            column_config={
+                "name": st.column_config.TextColumn("Card Name", help="e.g. HDFC Swiggy Card, ICICI Amazon Pay"),
+                "bank": st.column_config.TextColumn("Bank", help="e.g. HDFC, ICICI, SBI, AXIS, FEDERAL, KOTAK, AMEX"),
+                "last4": st.column_config.TextColumn("Last 4 Digits", max_chars=4),
+                "itemized_via_gmail": st.column_config.CheckboxColumn("Itemized via Gmail", help="Check if individual swipes are pulled from Gmail so lump-sum CRED bills are auto-excluded"),
+                "default_category": st.column_config.SelectboxColumn("CRED Fallback Category", options=card_cat_options),
+            },
+        )
+
+        st.markdown("**Rent Amount / Landlord Heuristics** (optional exact-amount or landlord rules)")
+        rent_rows = user_prof.get("rent_amount_rules", [])
+        rent_df_init = pd.DataFrame(
+            rent_rows if rent_rows else [{"keyword": "", "exact_amount": None, "min_amount": None}]
+        )
+        for col_name in ("keyword", "exact_amount", "min_amount"):
+            if col_name not in rent_df_init.columns:
+                rent_df_init[col_name] = "" if col_name == "keyword" else None
+        edited_rent_df = st.data_editor(
+            rent_df_init[["keyword", "exact_amount", "min_amount"]],
+            num_rows="dynamic",
+            width="stretch",
+            hide_index=True,
+            key="prof_rent_editor",
+            column_config={
+                "keyword": st.column_config.TextColumn("Landlord / Narration Keyword (optional)"),
+                "exact_amount": st.column_config.NumberColumn("Exact Amount (₹)", min_value=0.0, step=500.0, format="%.0f"),
+                "min_amount": st.column_config.NumberColumn("Min Amount (₹)", min_value=0.0, step=500.0, format="%.0f"),
+            },
+        )
+
+        if st.button("Save Personal Profile & Cards", type="primary", key="prof_save_btn"):
+            new_cards = []
+            for _, cr in edited_cards_df.iterrows():
+                cname = str(cr.get("name") or "").strip()
+                cbank = str(cr.get("bank") or "").strip()
+                cl4 = str(cr.get("last4") or "").strip()
+                if cname or cbank or cl4:
+                    new_cards.append({
+                        "name": cname,
+                        "bank": cbank,
+                        "last4": cl4,
+                        "itemized_via_gmail": bool(cr.get("itemized_via_gmail", False)),
+                        "default_category": str(cr.get("default_category") or "Auto (Threshold)"),
+                    })
+            new_rent = []
+            for _, rr in edited_rent_df.iterrows():
+                rkw = str(rr.get("keyword") or "").strip()
+                ea = rr.get("exact_amount")
+                ma = rr.get("min_amount")
+                ea_val = None if pd.isna(ea) or not ea else float(ea)
+                ma_val = None if pd.isna(ma) or not ma else float(ma)
+                if rkw or ea_val or ma_val:
+                    new_rent.append({"keyword": rkw, "exact_amount": ea_val, "min_amount": ma_val})
+            save_user_profile({
+                "account_holder_names": [k.strip() for k in prof_names.split(",") if k.strip()],
+                "self_transfer_keywords": [k.strip() for k in prof_self.split(",") if k.strip()],
+                "employer_keywords": [k.strip() for k in prof_emp.split(",") if k.strip()],
+                "statement_header_skip_tokens": [k.strip() for k in prof_hdr_skip.split(",") if k.strip()],
+                "rent_amount_rules": new_rent,
+                "cards": new_cards,
+            })
+            st.session_state["rules_feedback"] = ("success", f"Saved personal profile & **{len(new_cards)}** credit card(s) locally to `user_profile.json`.")
             st.rerun()
 
 # ==========================================
