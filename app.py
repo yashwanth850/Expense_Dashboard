@@ -722,8 +722,42 @@ def record_holdings_upload(
                 float(tot_cur),
             ),
         )
+        # Supersede any Gmail-synthesized rows now covered by this newer official statement,
+        # and re-enable post-statement wealth events so newer Groww SIP / CDSL buys apply automatically.
+        uploaded_classes = set(holdings_df["asset_class"].dropna().astype(str).tolist()) if "asset_class" in holdings_df.columns else set()
+        min_as_of = min(as_of_dates)
+        max_as_of = max(as_of_dates)
+        if "Mutual Funds" in uploaded_classes:
+            conn.execute(
+                "DELETE FROM portfolio_holdings WHERE upload_id = 'gmail_wealth_sync' AND asset_class = 'Mutual Funds' AND as_of_date <= ?",
+                (max_as_of,),
+            )
+            try:
+                conn.execute(
+                    "UPDATE wealth_tax_events SET extra_json = '' WHERE event_type = 'Groww MF Allocation' AND extra_json = 'applied_to_holdings' AND event_date > ?",
+                    (min_as_of,),
+                )
+            except sqlite3.OperationalError:
+                pass
+        if any(c != "Mutual Funds" for c in uploaded_classes):
+            conn.execute(
+                "DELETE FROM portfolio_holdings WHERE upload_id = 'gmail_wealth_sync' AND asset_class != 'Mutual Funds' AND as_of_date <= ?",
+                (max_as_of,),
+            )
+            try:
+                conn.execute(
+                    "UPDATE wealth_tax_events SET extra_json = '' WHERE event_type LIKE 'CDSL Demat%' AND extra_json = 'applied_to_holdings' AND event_date > ?",
+                    (min_as_of,),
+                )
+            except sqlite3.OperationalError:
+                pass
     conn.commit()
     conn.close()
+    if inserted > 0:
+        try:
+            apply_wealth_events_to_portfolio_holdings(DB_PATH)
+        except Exception:
+            pass
     return inserted, 0
 
 

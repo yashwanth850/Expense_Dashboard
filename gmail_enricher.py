@@ -975,79 +975,182 @@ def apply_receipt_and_travel_enrichments_to_ledger(db_path: str = "expenses.db")
 
 def apply_wealth_events_to_portfolio_holdings(db_path: str = "expenses.db") -> int:
     """
-    Idempotently applies post-statement Groww MF SIP allocations and CDSL Demat Credit/Debit events
-    (strictly with `event_date > portfolio_holdings.as_of_date`) to `portfolio_holdings`,
-    marking each applied event (`applied_to_holdings`) so it is never double-counted.
+    Idempotently applies post-statement Groww MF allocations and CDSL Demat Credit/Debit events
+    (strictly comparing each event against that holding's or asset class's `as_of_date`) to `portfolio_holdings`,
+    auto-inserting brand-new post-statement stocks/MFs and marking each applied event so it is never double-counted.
     """
     init_enrichment_tables(db_path)
     conn = sqlite3.connect(db_path)
     holdings = pd.read_sql_query("SELECT * FROM portfolio_holdings", conn)
     events = pd.read_sql_query("SELECT * FROM wealth_tax_events ORDER BY event_date ASC", conn)
-    if holdings.empty or events.empty:
+    if events.empty:
         conn.close()
         return 0
 
-    base_dates = [str(d) for d in holdings["as_of_date"].dropna() if str(d).strip()]
-    cutoff_date = max(base_dates) if base_dates else ""
+    # Per-asset-class statement cutoffs (prevents an MF statement date from blocking Equity events, and vice-versa)
+    mf_dates = [
+        str(d) for d in holdings[holdings["asset_class"] == "Mutual Funds"]["as_of_date"].dropna()
+        if str(d).strip()
+    ] if not holdings.empty else []
+    eq_dates = [
+        str(d) for d in holdings[holdings["asset_class"] != "Mutual Funds"]["as_of_date"].dropna()
+        if str(d).strip()
+    ] if not holdings.empty else []
+    mf_cutoff = max(mf_dates) if mf_dates else ""
+    eq_cutoff = max(eq_dates) if eq_dates else ""
+
     applied = 0
 
     for _, ev in events.iterrows():
-        if str(ev.get("extra_json") or "") == "applied_to_holdings":
+        if str(ev.get("extra_json") or "") in ("applied_to_holdings", "skipped_mf_demat_dup"):
             continue
-        ev_dt = str(ev.get("event_date") or "")
-        if cutoff_date and ev_dt <= cutoff_date:
+        ev_dt = str(ev.get("event_date") or "").strip()
+        etype = str(ev.get("event_type") or "")
+        if not ev_dt or etype not in ("Groww MF Allocation", "CDSL Demat Credit", "CDSL Demat Debit"):
             continue
 
-        etype = str(ev.get("event_type") or "")
         units = float(ev.get("units") or 0.0)
         amt = float(ev.get("amount") or 0.0)
         nav = float(ev.get("nav_or_price") or 0.0)
         isin = str(ev.get("isin_or_ref") or "").strip()
         title = str(ev.get("title") or "").strip()
-
-        target_row = None
-        if etype.startswith("CDSL Demat") and isin:
-            m = holdings[holdings["isin"].astype(str).str.upper() == isin.upper()]
-            if not m.empty:
-                target_row = m.iloc[0]
-        elif etype == "Groww MF Allocation" and title:
-            t_words = [w for w in re.sub(r"[^A-Z0-9\s]", "", title.upper()).split() if len(w) > 2][:4]
-            if t_words:
-                scores = holdings["asset_name"].astype(str).str.upper().apply(
-                    lambda n: sum(1 for w in t_words if w in n)
-                )
-                best_idx = scores.idxmax()
-                if scores.loc[best_idx] >= min(2, len(t_words)):
-                    target_row = holdings.loc[best_idx]
-
-        if target_row is None or units == 0:
+        if units == 0:
             continue
 
-        hh = str(target_row["holding_hash"])
-        new_qty = max(0.0, float(target_row["quantity"] or 0.0) + units)
-        new_inv = max(0.0, float(target_row["invested_value"] or 0.0) + amt)
-        ltp = float(target_row["ltp"] or 0.0) or nav
-        new_cur = round(new_qty * ltp, 2) if ltp > 0 else float(target_row["current_value"] or 0.0) + amt
-        new_avg = round(new_inv / new_qty, 4) if new_qty > 0 else float(target_row["avg_cost"] or 0.0)
-        new_pnl = round(new_cur - new_inv, 2)
-        new_pct = round((new_pnl / new_inv * 100.0), 2) if new_inv > 0 else 0.0
+        is_mf_ev = (etype == "Groww MF Allocation")
+        # SEBI ISIN rule: `INF...` CDSL credits are Mutual Funds or ETFs.
+        # Non-ETF Mutual Fund credits in CDSL duplicate `Groww MF Allocation` emails (which have exact ₹ amount & NAV),
+        # so only apply `INF...` CDSL events when they match an existing ETF holding or clearly represent an ETF.
+        is_cdsl_inf = etype.startswith("CDSL Demat") and isin.upper().startswith("INF")
+        target_row = None
+        if not holdings.empty:
+            if etype.startswith("CDSL Demat") and isin:
+                m = holdings[holdings["isin"].astype(str).str.upper() == isin.upper()]
+                if not m.empty:
+                    target_row = m.sort_values("quantity", ascending=False).iloc[0]
+            elif is_mf_ev and title:
+                mf_pool = holdings[holdings["asset_class"] == "Mutual Funds"]
+                if mf_pool.empty:
+                    mf_pool = holdings
+                t_words = [w for w in re.sub(r"[^A-Z0-9\s]", "", title.upper()).split() if len(w) > 2][:5]
+                if t_words:
+                    scores = mf_pool["asset_name"].astype(str).str.upper().apply(
+                        lambda n: sum(1 for w in t_words if w in n)
+                    )
+                    best_score = int(scores.max())
+                    if best_score >= min(2, len(t_words)):
+                        top_cands = mf_pool.loc[scores[scores == best_score].index]
+                        target_row = top_cands.sort_values("quantity", ascending=False).iloc[0]
 
-        conn.execute(
-            """UPDATE portfolio_holdings
-               SET quantity=?, avg_cost=?, ltp=?, invested_value=?, current_value=?, unrealized_pnl=?, pnl_pct=?, as_of_date=?
-               WHERE holding_hash=?""",
-            (new_qty, new_avg, ltp, new_inv, new_cur, new_pnl, new_pct, ev_dt, hh),
-        )
-        conn.execute(
-            "UPDATE wealth_tax_events SET extra_json='applied_to_holdings' WHERE event_hash=?",
-            (str(ev["event_hash"]),),
-        )
-        # Keep in-memory copy updated for subsequent events in the same run
-        h_idx = holdings.index[holdings["holding_hash"] == hh][0]
-        holdings.at[h_idx, "quantity"] = new_qty
-        holdings.at[h_idx, "invested_value"] = new_inv
-        holdings.at[h_idx, "current_value"] = new_cur
-        applied += 1
+        if is_cdsl_inf and target_row is None:
+            t_u_chk = title.upper()
+            is_etf_title = any(k in t_u_chk for k in ("ETF", "EXCHANGE TRADED", "BEES", "GOLD", "SILVER"))
+            if not is_etf_title:
+                conn.execute(
+                    "UPDATE wealth_tax_events SET extra_json='skipped_mf_demat_dup' WHERE event_hash=?",
+                    (str(ev["event_hash"]),),
+                )
+                continue
+
+        if target_row is not None:
+            # Compare against THIS specific holding's own statement date
+            target_as_of = str(target_row.get("as_of_date") or "").strip()
+            if target_as_of and ev_dt <= target_as_of:
+                continue
+
+            hh = str(target_row["holding_hash"])
+            old_qty = float(target_row["quantity"] or 0.0)
+            old_inv = float(target_row["invested_value"] or 0.0)
+            old_avg = float(target_row["avg_cost"] or 0.0)
+            ltp = float(target_row["ltp"] or 0.0) or nav or old_avg
+
+            new_qty = max(0.0, old_qty + units)
+            if amt > 0:
+                delta_inv = amt if units > 0 else -amt
+            elif units > 0:
+                # CDSL Demat Credit emails don't carry trade price; estimate cost from LTP/avg_cost so invested_value tracks growth
+                delta_inv = round(units * (nav or ltp or old_avg), 2)
+            else:
+                # CDSL Demat Debit (sell): reduce invested basis proportionally using existing avg_cost
+                delta_inv = round(units * (old_avg or (old_inv / old_qty if old_qty > 0 else ltp)), 2)
+
+            new_inv = max(0.0, round(old_inv + delta_inv, 2))
+            if new_qty == 0:
+                new_inv = 0.0
+            new_cur = round(new_qty * ltp, 2) if ltp > 0 else max(0.0, round(float(target_row["current_value"] or 0.0) + delta_inv, 2))
+            new_avg = round(new_inv / new_qty, 4) if new_qty > 0 else old_avg
+            new_pnl = round(new_cur - new_inv, 2)
+            new_pct = round((new_pnl / new_inv * 100.0), 2) if new_inv > 0 else 0.0
+
+            conn.execute(
+                """UPDATE portfolio_holdings
+                   SET quantity=?, avg_cost=?, ltp=?, invested_value=?, current_value=?, unrealized_pnl=?, pnl_pct=?, as_of_date=?
+                   WHERE holding_hash=?""",
+                (new_qty, new_avg, ltp, new_inv, new_cur, new_pnl, new_pct, ev_dt, hh),
+            )
+            conn.execute(
+                "UPDATE wealth_tax_events SET extra_json='applied_to_holdings' WHERE event_hash=?",
+                (str(ev["event_hash"]),),
+            )
+            h_idx = holdings.index[holdings["holding_hash"] == hh][0]
+            holdings.at[h_idx, "quantity"] = new_qty
+            holdings.at[h_idx, "avg_cost"] = new_avg
+            holdings.at[h_idx, "ltp"] = ltp
+            holdings.at[h_idx, "invested_value"] = new_inv
+            holdings.at[h_idx, "current_value"] = new_cur
+            holdings.at[h_idx, "as_of_date"] = ev_dt
+            applied += 1
+        elif units > 0:
+            # Brand-new holding bought AFTER the latest statement for that asset class (never resurrect old sold stocks)
+            cls_cutoff = mf_cutoff if is_mf_ev else eq_cutoff
+            if cls_cutoff and ev_dt <= cls_cutoff:
+                continue
+
+            if is_mf_ev:
+                asset_cls = "Mutual Funds"
+                sub_cat = "Mutual Fund"
+                broker = "Groww (Gmail Sync)"
+                unit_price = nav if nav > 0 else (round(amt / units, 4) if amt > 0 else 0.0)
+                inv_val = round(amt, 2) if amt > 0 else round(units * unit_price, 2)
+                cur_val = inv_val
+                hh_key = f"gmail_mf|{title.upper()}"
+                isin_val = ""
+            else:
+                t_u = title.upper()
+                asset_cls = "Gold / Commodities" if "GOLD" in t_u else ("ETFs" if "ETF" in t_u else "Indian Equities")
+                sub_cat = "Gold ETF" if asset_cls == "Gold / Commodities" else ("ETF" if asset_cls == "ETFs" else "Direct Equity")
+                broker = "Groww / CDSL (Gmail Sync)"
+                unit_price = nav if nav > 0 else (round(amt / units, 2) if amt > 0 else 0.0)
+                inv_val = round(amt, 2) if amt > 0 else round(units * unit_price, 2)
+                cur_val = inv_val
+                hh_key = f"gmail_cdsl|{isin.upper() or title.upper()}"
+                isin_val = isin.upper()
+
+            hh = hashlib.md5(hh_key.encode()).hexdigest()
+            conn.execute(
+                """INSERT OR REPLACE INTO portfolio_holdings
+                   (holding_hash, asset_name, isin, asset_class, sub_category, folio_no, broker,
+                    quantity, avg_cost, ltp, invested_value, current_value, unrealized_pnl, pnl_pct,
+                    day_change_pct, xirr, ticker, as_of_date, price_updated_at, upload_id, source_file)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    hh, title[:120], isin_val, asset_cls, sub_cat, "", broker,
+                    round(units, 4), unit_price, unit_price, inv_val, cur_val, 0.0, 0.0,
+                    0.0, "", "", ev_dt, "", "gmail_wealth_sync", "Gmail Groww/CDSL Sync",
+                ),
+            )
+            conn.execute(
+                "UPDATE wealth_tax_events SET extra_json='applied_to_holdings' WHERE event_hash=?",
+                (str(ev["event_hash"]),),
+            )
+            new_row = pd.DataFrame([{
+                "holding_hash": hh, "asset_name": title[:120], "isin": isin_val,
+                "asset_class": asset_cls, "sub_category": sub_cat, "folio_no": "", "broker": broker,
+                "quantity": round(units, 4), "avg_cost": unit_price, "ltp": unit_price,
+                "invested_value": inv_val, "current_value": cur_val, "as_of_date": ev_dt,
+            }])
+            holdings = pd.concat([holdings, new_row], ignore_index=True)
+            applied += 1
 
     conn.commit()
     conn.close()
@@ -1318,7 +1421,11 @@ def run_full_3year_gmail_enrichment(
         travel_list = parse_travel_emails(mmt_emails, indigo_emails, transit_emails)
 
         _step(0.82, "4/4 Fetching Groww SIPs, CDSL Demat credits, Dividends & ITR Tax filings...")
-        groww_emails = _fetch_raw_query_imap(M, f"after:{since_str} from:noreply@groww.in allocated", max_msgs=250)
+        groww_emails = _fetch_raw_query_imap(
+            M,
+            f'after:{since_str} from:noreply@groww.in (allocated OR "units allotted")',
+            max_msgs=250,
+        )
         cdsl_emails = _fetch_raw_query_imap(M, f"after:{since_str} from:services@cdslindia.co.in Demat", max_msgs=200)
         itd_emails = _fetch_raw_query_imap(
             M,
@@ -1361,11 +1468,14 @@ def run_full_3year_gmail_enrichment(
         conn.execute(
             """INSERT OR REPLACE INTO wealth_tax_events
                (event_hash, event_type, event_date, title, isin_or_ref, units, nav_or_price, amount, extra_json, msg_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?,
+                       CASE WHEN (SELECT extra_json FROM wealth_tax_events WHERE event_hash=?) IN ('applied_to_holdings', 'skipped_mf_demat_dup')
+                            THEN (SELECT extra_json FROM wealth_tax_events WHERE event_hash=?) ELSE ? END,
+                       ?)""",
             (
                 ev["event_hash"], ev["event_type"], ev["event_date"], ev["title"],
                 ev["isin_or_ref"], float(ev["units"]), float(ev["nav_or_price"]),
-                float(ev["amount"]), ev["extra_json"], ev["msg_id"],
+                float(ev["amount"]), ev["event_hash"], ev["event_hash"], ev["extra_json"], ev["msg_id"],
             ),
         )
     for ir in itr_rows:

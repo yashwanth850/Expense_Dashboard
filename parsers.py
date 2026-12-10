@@ -695,19 +695,36 @@ def parse_holdings_pdf(reader: PdfReader, filename: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _extract_as_of_date_from_rows(raw_df: pd.DataFrame) -> str:
-    """Scans top metadata rows of Groww/broker sheets for 'AS ON YYYY-MM-DD' or 'as on DD-MM-YYYY'."""
-    pat = re.compile(r"AS\s+ON\s+(\d{4}-\d{2}-\d{2}|\d{1,2}[-/\s][A-Za-z0-9]{2,3}[-/\s]\d{2,4})", re.I)
+def _extract_as_of_date_from_rows(raw_df: pd.DataFrame, filename: str = "") -> str:
+    """Scans top metadata rows (and filename fallback) of Groww/broker sheets for the true statement date."""
+    patterns = [
+        re.compile(r"(?:AS\s+ON|AS\s+OF|STATEMENT\s+DATE|REPORT\s+DATE)\s*:?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[-/\s][A-Za-z0-9]{2,3}[-/\s]\d{2,4})", re.I),
+        re.compile(r"\bTO\s+(\d{4}-\d{2}-\d{2}|\d{1,2}[-/\s][A-Za-z0-9]{2,3}[-/\s]\d{2,4})", re.I),
+    ]
     for r_idx in range(min(15, len(raw_df))):
         txt = " ".join(str(v) for v in raw_df.iloc[r_idx].tolist() if pd.notna(v))
-        m = pat.search(txt)
-        if m:
-            raw_dt = m.group(1).strip()
+        for pat in patterns:
+            m = pat.search(txt)
+            if m:
+                raw_dt = m.group(1).strip()
+                dt = pd.to_datetime(raw_dt, format="%Y-%m-%d", errors="coerce")
+                if pd.isna(dt):
+                    dt = pd.to_datetime(raw_dt, dayfirst=True, errors="coerce")
+                if not pd.isna(dt):
+                    return dt.strftime("%Y-%m-%d")
+
+    # Fallback: extract latest date embedded in broker filenames (e.g. Mutual_Funds_..._02-12-2026_02-12-2026.xlsx)
+    if filename:
+        fn_dates = []
+        for raw_dt in re.findall(r"(\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})", str(filename)):
             dt = pd.to_datetime(raw_dt, format="%Y-%m-%d", errors="coerce")
             if pd.isna(dt):
-                dt = pd.to_datetime(raw_dt, dayfirst=True, errors="coerce")
-            if not pd.isna(dt):
-                return dt.strftime("%Y-%m-%d")
+                dt = pd.to_datetime(raw_dt, format="%d-%m-%Y", errors="coerce")
+            if not pd.isna(dt) and 2015 <= dt.year <= 2035:
+                fn_dates.append(dt)
+        if fn_dates:
+            return max(fn_dates).strftime("%Y-%m-%d")
+
     return pd.Timestamp.today().strftime("%Y-%m-%d")
 
 
@@ -716,7 +733,7 @@ def _try_parse_portfolio_table(raw_df: pd.DataFrame, filename: str) -> pd.DataFr
     if raw_df is None or raw_df.empty:
         return None
 
-    as_of_detected = _extract_as_of_date_from_rows(raw_df)
+    as_of_detected = _extract_as_of_date_from_rows(raw_df, filename=filename)
     top_text = " ".join(
         str(v) for r_i in range(min(15, len(raw_df))) for v in raw_df.iloc[r_i].tolist() if pd.notna(v)
     ).upper()
